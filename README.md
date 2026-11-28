@@ -13,7 +13,22 @@ Web tĩnh để **chiếu slide trên laptop và điều khiển bằng điện 
 
 Laptop và điện thoại kết nối **trực tiếp với nhau** qua WebRTC. Slide và ghi chú không được tải lên máy chủ nào. Máy chủ công cộng của PeerJS chỉ dùng để hai máy tìm thấy nhau.
 
+Dùng cùng **Class Desk** (`../courses-management`): runner của Class Desk tự phục vụ thư mục này trên mạng LAN. Trong trang buổi học bấm **Trình chiếu**: cửa sổ này mở ra với `?classdesk=1`, nhận sẵn slide và báo slide đang chiếu về Class Desk. Không cần chạy `serve.py` riêng.
+
 ---
+
+## Chạy trên laptop, không cần GitHub Pages
+
+Mã QR được tạo từ địa chỉ trang đang mở. Vì vậy **không mở `index.html` bằng cách nhấp đúp** (`file://…`) hay qua `localhost`: điện thoại sẽ không vào được link trong mã QR.
+
+1. Nhấp đúp `start.command` (macOS), hoặc chạy `python3 serve.py` trong thư mục này.
+   - Lần đầu, nếu macOS chặn file: chuột phải › **Open**.
+   - Nếu macOS hỏi cho phép Python nhận kết nối mạng, chọn **Allow**.
+2. Trình duyệt tự mở trang bằng IP mạng LAN, dạng `http://192.168.x.x:8000/`. Mở bằng `localhost` sẽ được tự chuyển sang địa chỉ này.
+3. Laptop và điện thoại phải dùng **cùng một mạng Wi-Fi**. Wi-Fi trường học, quán cà phê thường chặn các máy kết nối với nhau. Khi đó, phát hotspot từ điện thoại cho laptop dùng.
+4. Vẫn cần Internet: các thư viện và máy chủ PeerJS (giúp hai máy tìm thấy nhau) được tải từ mạng.
+
+Đóng cửa sổ Terminal để dừng.
 
 ## 1. Đưa lên GitHub Pages (làm một lần)
 

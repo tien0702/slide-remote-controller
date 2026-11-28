@@ -91,10 +91,22 @@
 
   function librariesReady() {
     const missing = [];
-    if (!window.pdfjsLib) missing.push('pdf.js');
     if (!window.Peer) missing.push('PeerJS');
     return missing;
   }
+
+  /* =====================================================================
+     CLASS DESK: mở từ công cụ giảng dạy (?classdesk), nhận file qua postMessage
+     và báo slide đang chiếu cho cửa sổ Class Desk.
+     ===================================================================== */
+  const Embed = {
+    on: new URLSearchParams(location.search).has('classdesk') && !!window.opener,
+    origin: null,
+    post(m) {
+      if (!this.origin || !window.opener) return;
+      try { window.opener.postMessage(Object.assign({ from: 'slide-remote' }, m), this.origin); } catch (e) {}
+    }
+  };
 
   /* =====================================================================
      LAPTOP: trang chủ + màn chiếu
@@ -154,6 +166,18 @@
       });
 
       $('clearBtn').addEventListener('click', () => { st.pdf = st.pptx = st.txt = null; update(); });
+      if (Embed.on) {
+        addEventListener('message', e => {
+          const d = e.data;
+          if (e.source !== window.opener || !d || d.type !== 'tc:load' || !Array.isArray(d.files)) return;
+          Embed.origin = e.origin;
+          st.pdf = st.pptx = st.txt = null;
+          take(d.files);
+          if (st.pdf || st.pptx) this.load(st);
+        });
+        this.msg('Đang nhận slide từ Class Desk…');
+        try { window.opener.postMessage({ from: 'slide-remote', type: 'tc:ready' }, '*'); } catch (e) {}
+      }
       $('startBtn').addEventListener('click', () => this.load(st));
       const demoBtn = $('demoBtn');
       if (demoBtn) demoBtn.addEventListener('click', () => { location.hash = 'demo'; location.reload(); });
@@ -228,7 +252,31 @@
       this.pptxBuf = await file.arrayBuffer();
       let info;
       try {
-        info = await NotesParser.notesFromPptxZip(await JSZip.loadAsync(this.pptxBuf.slice(0)), s => new DOMParser().parseFromString(s, 'application/xml'));
+        const zip = await JSZip.loadAsync(this.pptxBuf.slice(0));
+        info = await NotesParser.notesFromPptxZip(zip, s => new DOMParser().parseFromString(s, 'application/xml'));
+        /* [Content_Types].xml có thể khai báo phần không có trong gói (PptxGenJS ghi thừa slideMasterN.xml).
+           PowerPoint bỏ qua, nhưng pptx-preview gặp lỗi và trả về 0 slide, nên lọc bỏ trước khi hiển thị. */
+        let dirty = false;
+        const ct = zip.file('[Content_Types].xml');
+        if (ct) {
+          const xml = await ct.async('string');
+          const fixed = xml.replace(/<Override\b[^>]*PartName="\/([^"]+)"[^>]*\/>/g, (m, p) => (zip.file(p) ? m : ''));
+          if (fixed !== xml) { zip.file('[Content_Types].xml', fixed); dirty = true; }
+        }
+        /* pptx-preview đọc màu nền của layout mà không qua bảng clrMap của master: nền dùng schemeClr
+           tx1/bg1/tx2/bg2 (VD slide tiêu đề nền tối) bị hiển thị thành trắng. Đổi sẵn sang tên màu theme. */
+        const map = { bg1: 'lt1', tx1: 'dk1', bg2: 'lt2', tx2: 'dk2' };
+        const master = zip.file(/^ppt\/slideMasters\/slideMaster\d+\.xml$/)[0];
+        if (master) {
+          const tag = ((await master.async('string')).match(/<p:clrMap\b[^>]*>/) || [''])[0];
+          tag.replace(/\b(bg1|tx1|bg2|tx2)="(\w+)"/g, (m, k, v) => { map[k] = v; return m; });
+        }
+        for (const f of zip.file(/^ppt\/(slideLayouts\/slideLayout|slides\/slide)\d+\.xml$/)) {
+          const x = await f.async('string');
+          const y = x.replace(/<p:bg>[\s\S]*?<\/p:bg>/, bg => bg.replace(/(<a:schemeClr\s+val=")(bg1|tx1|bg2|tx2)"/g, (m, a, v) => a + map[v] + '"'));
+          if (y !== x) { zip.file(f.name, y); dirty = true; }
+        }
+        if (dirty) this.pptxBuf = await zip.generateAsync({ type: 'arraybuffer' });
       } catch (e) { throw new Error('File PowerPoint bị lỗi hoặc không phải .pptx. Hãy mở bằng PowerPoint và lưu lại.'); }
       this.ratio = info.size.cy / info.size.cx;
       const th = Math.round(THUMB_W * this.ratio);
@@ -288,7 +336,7 @@
       $('qrClose').onclick = () => this.setQr(false);
       $('sFull').onclick = () => this.fullscreen();
       $('sNotes').onclick = () => this.downloadNotes();
-      $('sExit').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); if (this.demo) { toast('Đây là bản xem thử: nút Thoát đưa về trang chủ.'); return; } location.href = location.pathname; };
+      $('sExit').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); if (this.demo) { toast('Đây là bản xem thử: nút Thoát đưa về trang chủ.'); return; } Embed.post({ type: 'tc:exit' }); if (Embed.origin) { window.close(); return; } location.href = location.pathname; };
       $('stage').addEventListener('click', () => this.go(this.index + 1));
       addEventListener('keydown', e => {
         if (e.target.closest('input, textarea')) return;
@@ -371,7 +419,9 @@
             await new Promise(r => setTimeout(r, 30));
             const el = $('pptxThumbs').querySelector('.pptx-preview-slide-wrapper');
             if (!el) continue;
-            const html = el.outerHTML;
+            const clone = el.cloneNode(true);
+            await this.shrinkImages(clone);
+            const html = clone.outerHTML;
             if (html.length > 4000000) continue;
             m = { t: 'thumbHtml', i, html, w: THUMB_W, h: Math.round(THUMB_W * this.ratio) };
           } else {
@@ -382,6 +432,51 @@
           this.thumbs[i] = m;
           this.broadcast(m);
         } catch (e) {}
+      }
+    },
+
+    /* pptx-preview nhúng ảnh gốc dạng base64 vào HTML slide (bộ 30 slide có thể lên tới ~10 MB).
+       Thu nhỏ ảnh về cỡ ảnh xem trước để gửi sang điện thoại nhanh. Ảnh trùng nhau chỉ xử lý một lần. */
+    async shrinkImages(root) {
+      const cache = this.shrinkCache || (this.shrinkCache = new Map());
+      const MAX = 720;
+      for (const im of root.querySelectorAll('img')) {
+        const src = im.getAttribute('src') || '';
+        if (src.length < 30000 || !/^data:image\/(png|jpe?g|gif|webp|bmp)/i.test(src)) continue;
+        if (!cache.has(src)) {
+          cache.set(src, await new Promise(res => {
+            const img = new Image();
+            img.onload = () => {
+              try {
+                const s = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
+                const c = document.createElement('canvas');
+                c.width = Math.max(1, Math.round(img.naturalWidth * s));
+                c.height = Math.max(1, Math.round(img.naturalHeight * s));
+                c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                let d = c.toDataURL('image/webp', 0.82);
+                if (!d.startsWith('data:image/webp')) d = /^data:image\/jpe?g/i.test(src) ? c.toDataURL('image/jpeg', 0.82) : c.toDataURL('image/png');
+                res(d.length < src.length ? d : src);
+              } catch (e) { res(src); }
+            };
+            img.onerror = () => res(src);
+            img.src = src;
+          }));
+        }
+        im.setAttribute('src', cache.get(src));
+      }
+    },
+
+    /* Gửi ảnh xem trước cho một điện thoại: slide đang chiếu và kế tiếp trước, rồi lần lượt các slide khác,
+       chờ kênh dữ liệu vơi bớt để lệnh chuyển slide không phải xếp hàng sau cả bộ ảnh. */
+    async pushThumbs(conn) {
+      const order = Array.from({ length: this.count }, (_, i) => i)
+        .sort((a, b) => (a >= this.index ? a - this.index : 1e4 + this.index - a) - (b >= this.index ? b - this.index : 1e4 + this.index - b));
+      for (const i of order) {
+        const m = this.thumbs[i];
+        if (!m) continue;
+        while (conn.open && ((conn.dataChannel && conn.dataChannel.bufferedAmount > 256000) || conn.bufferSize > 0)) await new Promise(r => setTimeout(r, 40));
+        if (!conn.open) return;
+        try { conn.send(m); } catch (e) { return; }
       }
     },
 
@@ -406,7 +501,10 @@
       this.sendState();
     },
     stateMsg() { return { t: 'state', i: this.index, blank: this.blank, qr: this.qr }; },
-    sendState() { this.broadcast(this.stateMsg()); },
+    sendState() {
+      this.broadcast(this.stateMsg());
+      Embed.post({ type: 'tc:slide', index: this.index, count: this.count, title: this.title });
+    },
     broadcast(m) { this.conns.forEach(c => { if (c.open) { try { c.send(m); } catch (e) {} } }); },
 
     laser(m) {
@@ -438,6 +536,10 @@
       qr.make();
       $('qrBox').innerHTML = qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
       $('qrCode').textContent = this.code;
+      /* QR lấy theo địa chỉ trang: mở bằng file:// hoặc localhost thì điện thoại không vào được. */
+      if (location.protocol === 'file:' || /^(localhost|127\.|\[::1\]$|0\.0\.0\.0$)/.test(location.hostname)) {
+        toast('Mã QR sẽ không mở được trên điện thoại vì trang đang mở bằng ' + (location.protocol === 'file:' ? 'file trên máy' : 'localhost') + '. Hãy chạy start.command (hoặc python3 serve.py) để mở bằng IP mạng LAN.', 12000);
+      }
     },
 
     updateConnUi() {
@@ -478,7 +580,7 @@
         this.updateConnUi();
         conn.send({ t: 'hello', count: this.count, title: this.title, notes: this.notes, code: this.code });
         conn.send(this.stateMsg());
-        this.thumbs.forEach(m => { if (m) conn.send(m); });
+        this.pushThumbs(conn);
         if (this.qr) { setTimeout(() => this.setQr(false), 1200); }
         toast('Điện thoại đã kết nối');
       });
@@ -561,12 +663,21 @@
       this.status('Đang kết nối…', false);
       const conn = this.peer.connect(PREFIX + this.code.toLowerCase(), { reliable: true });
       this.conn = conn;
-      conn.on('open', () => { this.status('Đã kết nối', true); this.vibrate(30); });
+      /* WebRTC đôi khi kẹt ở bước dò đường mạng mà không báo lỗi: quá 10 giây thì quay số lại. */
+      clearTimeout(this.dialTimer);
+      this.dialTimer = setTimeout(() => {
+        if (this.conn !== conn || conn.open) return;
+        this.conn = null;
+        try { conn.close(); } catch (e) {}
+        this.status('Kết nối chậm, đang thử lại…', false);
+        this.connect();
+      }, 10000);
+      conn.on('open', () => { clearTimeout(this.dialTimer); this.status('Đã kết nối', true); this.vibrate(30); });
       conn.on('data', m => this.onMessage(m));
       conn.on('close', () => { if (this.conn === conn) { this.status('Mất kết nối, đang thử lại…', false); this.scheduleRetry(); } });
       conn.on('error', () => { if (this.conn === conn) this.scheduleRetry(); });
     },
-    scheduleRetry() { clearTimeout(this.retry); this.retry = setTimeout(() => this.connect(), 2500); },
+    scheduleRetry() { clearTimeout(this.retry); clearTimeout(this.dialTimer); this.retry = setTimeout(() => this.connect(), 1500); },
     send(m) { if (this.conn && this.conn.open) { try { this.conn.send(m); return true; } catch (e) {} } return false; },
 
     onMessage(m) {
